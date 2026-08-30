@@ -10,7 +10,7 @@ from vnpy.trader.event import (
 from vnpy.event import EventEngine, Event
 
 
-APP_NAME = "RpcService"
+APP_NAME = "WebTrader"
 
 
 class WebEngine(BaseEngine):
