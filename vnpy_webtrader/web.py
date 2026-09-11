@@ -1,8 +1,8 @@
 from enum import Enum
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 import asyncio
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import secrets
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, status, Depends, Query
@@ -49,6 +49,9 @@ SECRET_KEY = "test"                     # 数据加密密钥
 ALGORITHM = "HS256"                     # 加密算法
 ACCESS_TOKEN_EXPIRE_MINUTES = 30        # 令牌超时（分钟）
 
+credential_authenticator: Callable[[str, str], str | None] | None = None
+token_authorizer: Callable[[str, str], bool] | None = None
+
 
 # 实例化CryptContext用于处理哈希密码
 pwd_context: CryptContext = CryptContext(schemes=["sha256_crypt"], deprecated="auto")
@@ -58,6 +61,24 @@ oauth2_scheme: OAuth2PasswordBearer = OAuth2PasswordBearer(tokenUrl="token")
 
 # RPC客户端
 rpc_client: RpcClient = None
+
+
+def configure_security(
+    authenticator: Callable[[str, str], str | None],
+    authorizer: Callable[[str, str], bool],
+    secret_key: str,
+    algorithm: str = "HS256",
+    token_expire_minutes: int = 30,
+) -> None:
+    """Configure external authentication for the shared web application."""
+    global credential_authenticator, token_authorizer
+    global SECRET_KEY, ALGORITHM, ACCESS_TOKEN_EXPIRE_MINUTES
+
+    credential_authenticator = authenticator
+    token_authorizer = authorizer
+    SECRET_KEY = secret_key
+    ALGORITHM = algorithm
+    ACCESS_TOKEN_EXPIRE_MINUTES = token_expire_minutes
 
 
 def to_dict(o: object) -> dict:
@@ -81,6 +102,9 @@ class Token(BaseModel):
 
 def authenticate_user(current_username: str, username: str, password: str) -> str | Literal[False]:
     """校验用户"""
+    if credential_authenticator:
+        return credential_authenticator(username, password) or False
+
     hashed_password = pwd_context.hash(PASSWORD)
 
     if not secrets.compare_digest(current_username, username):
@@ -97,22 +121,27 @@ def create_access_token(data: dict, expires_delta: timedelta | None = None) -> s
     to_encode: dict = data.copy()
 
     if expires_delta:
-        expire: datetime = datetime.utcnow() + expires_delta
+        expire: datetime = datetime.now(timezone.utc) + expires_delta
     else:
-        expire = datetime.utcnow() + timedelta(minutes=15)
+        expire = datetime.now(timezone.utc) + timedelta(minutes=15)
 
     to_encode.update({"exp": expire})
     encoded_jwt: str = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
 
 
-async def get_access(token: str = Depends(oauth2_scheme)) -> bool:
-    """REST鉴权"""
+def validate_access_token(token: str, permission: str) -> bool:
+    """Validate a token with the configured permission provider."""
     credentials_exception: HTTPException = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Could not validate credentials",
         headers={"WWW-Authenticate": "Bearer"},
     )
+    if token_authorizer:
+        if not token_authorizer(token, permission):
+            raise credentials_exception
+        return True
+
     try:
         payload: dict = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         username_value = payload.get("sub")
@@ -126,6 +155,19 @@ async def get_access(token: str = Depends(oauth2_scheme)) -> bool:
         raise credentials_exception
 
     return True
+
+
+def require_access(permission: str) -> Callable:
+    """Create a FastAPI dependency for a trading permission."""
+    def dependency(token: str = Depends(oauth2_scheme)) -> bool:
+        return validate_access_token(token, permission)
+
+    return dependency
+
+
+def get_access(token: str = Depends(oauth2_scheme)) -> bool:
+    """Backward-compatible read access dependency."""
+    return validate_access_token(token, "trade.read")
 
 
 # 创建FastAPI应用
@@ -160,7 +202,7 @@ def login(form_data: OAuth2PasswordRequestForm = Depends()) -> dict:  # noqa: B0
 
 
 @app.post("/tick/{vt_symbol}")
-def subscribe(vt_symbol: str, access: bool = Depends(get_access)) -> None:
+def subscribe(vt_symbol: str, access: bool = Depends(require_access("trade.write"))) -> None:
     """订阅行情"""
     contract: ContractData | None = rpc_client.get_contract(vt_symbol)
     if not contract:
@@ -175,7 +217,7 @@ def subscribe(vt_symbol: str, access: bool = Depends(get_access)) -> None:
 
 
 @app.get("/tick")
-def get_all_ticks(access: bool = Depends(get_access)) -> list:
+def get_all_ticks(access: bool = Depends(require_access("trade.read"))) -> list:
     """查询行情信息"""
     ticks: list[TickData] = rpc_client.get_all_ticks()
     return [to_dict(tick) for tick in ticks]
@@ -194,7 +236,7 @@ class OrderRequestModel(BaseModel):
 
 
 @app.post("/order")
-def send_order(model: OrderRequestModel, access: bool = Depends(get_access)) -> str:
+def send_order(model: OrderRequestModel, access: bool = Depends(require_access("trade.write"))) -> str:
     """委托下单"""
     req: OrderRequest = OrderRequest(**model.__dict__)
 
@@ -211,7 +253,7 @@ def send_order(model: OrderRequestModel, access: bool = Depends(get_access)) -> 
 
 
 @app.delete("/order/{vt_orderid}")
-def cancel_order(vt_orderid: str, access: bool = Depends(get_access)) -> None:
+def cancel_order(vt_orderid: str, access: bool = Depends(require_access("trade.write"))) -> None:
     """委托撤单"""
     order: OrderData | None = rpc_client.get_order(vt_orderid)
     if not order:
@@ -226,35 +268,35 @@ def cancel_order(vt_orderid: str, access: bool = Depends(get_access)) -> None:
 
 
 @app.get("/order")
-def get_all_orders(access: bool = Depends(get_access)) -> list:
+def get_all_orders(access: bool = Depends(require_access("trade.read"))) -> list:
     """查询委托信息"""
     orders: list[OrderData] = rpc_client.get_all_orders()
     return [to_dict(order) for order in orders]
 
 
 @app.get("/trade")
-def get_all_trades(access: bool = Depends(get_access)) -> list:
+def get_all_trades(access: bool = Depends(require_access("trade.read"))) -> list:
     """查询成交信息"""
     trades: list[TradeData] = rpc_client.get_all_trades()
     return [to_dict(trade) for trade in trades]
 
 
 @app.get("/position")
-def get_all_positions(access: bool = Depends(get_access)) -> list:
+def get_all_positions(access: bool = Depends(require_access("trade.read"))) -> list:
     """查询持仓信息"""
     positions: list[PositionData] = rpc_client.get_all_positions()
     return [to_dict(position) for position in positions]
 
 
 @app.get("/account")
-def get_all_accounts(access: bool = Depends(get_access)) -> list:
+def get_all_accounts(access: bool = Depends(require_access("trade.read"))) -> list:
     """查询账户资金"""
     accounts: list[AccountData] = rpc_client.get_all_accounts()
     return [to_dict(account) for account in accounts]
 
 
 @app.get("/contract")
-def get_all_contracts(access: bool = Depends(get_access)) -> list:
+def get_all_contracts(access: bool = Depends(require_access("trade.read"))) -> list:
     """查询合约信息"""
     contracts: list[ContractData] = rpc_client.get_all_contracts()
     return [to_dict(contract) for contract in contracts]
@@ -264,7 +306,7 @@ def get_all_contracts(access: bool = Depends(get_access)) -> list:
 active_websockets: list[WebSocket] = []
 
 # 全局事件循环
-event_loop: asyncio.AbstractEventLoop = asyncio.get_event_loop()
+event_loop: asyncio.AbstractEventLoop | None = None
 
 
 async def get_websocket_access(
@@ -280,16 +322,12 @@ async def get_websocket_access(
     if token is None:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         raise credentials_exception
-    else:
-        payload: dict = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        username_value = payload.get("sub")
-        if username_value is None:
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-            raise credentials_exception
-        username: str = username_value
-        if not secrets.compare_digest(USERNAME, username):
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-            raise credentials_exception
+
+    try:
+        await asyncio.to_thread(validate_access_token, token, "trade.read")
+    except HTTPException as exception:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        raise credentials_exception from exception
 
     return True
 
@@ -316,7 +354,7 @@ async def websocket_broadcast(msg: str) -> None:
 
 def rpc_callback(topic: str, data: Any) -> None:
     """RPC回调函数"""
-    if not active_websockets:
+    if not active_websockets or event_loop is None or event_loop.is_closed():
         return
 
     message_data: dict = {
@@ -328,9 +366,10 @@ def rpc_callback(topic: str, data: Any) -> None:
 
 
 @app.on_event("startup")
-def startup_event() -> None:
+async def startup_event() -> None:
     """应用启动事件"""
-    global rpc_client
+    global event_loop, rpc_client
+    event_loop = asyncio.get_running_loop()
     rpc_client = RpcClient()
     rpc_client.callback = rpc_callback
     rpc_client.subscribe_topic("")
